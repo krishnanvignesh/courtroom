@@ -14,247 +14,829 @@ from courtroom.contract import check_contract, create_contract
 from courtroom.court import run_court_round
 from courtroom.docket import check_checkpoint, check_completion_gate
 from courtroom.evidence import verify_exhibit
-from courtroom.jury import JuryClient
 from courtroom.law import assemble_law, route_law
+from courtroom.jury import JuryClient
 from courtroom.opus_client import CourtClient, resolve_provider_and_model
 from courtroom.plan_court import challenge, judge
 from courtroom.replay_gate import run_replay_gate
 from courtroom.review_diff import review_diff
 
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+
+SERVER_INSTRUCTIONS = (
+    "Agent Courtroom is an adversarial verification and anti-drift governance harness for AI coding agents.\n\n"
+    "Tool groups and cost behavior:\n"
+    "- Read-only local checks ($0.00, no LLM): `court_verify_evidence` (verify quotes, Python AST / TS/JS symbols, and command receipts), "
+    "`court_assemble_law` (load full repository rules), `court_route_law` (load O(1) file-scoped rules), and "
+    "`court_replay_gate` (verify expected diff paths and allowed/forbidden file boundaries).\n"
+    "- Everyday software workflow: start scoped tasks with `court_contract` (`action='create'`) or full plans (`court_challenge` -> `court_judge`); "
+    "check active edits with `court_docket_checkpoint` or `court_review_diff`; run isolated spec-to-test verification with `court_blind_test`.\n"
+    "- Batch evaluation & closing: run `court_trial_round` across manifest items followed by `court_closing` to record lessons.\n\n"
+    "Host delegation & budget safety: when `provider='auto'` and no external API key is configured, LLM tools safely emit "
+    "`awaiting_host_review` prompt packets at $0.00 spend (or invoke MCP `sampling/createMessage` if supported by the client). "
+    "Paid LLM calls enforce the `budget_usd` cap before execution and raise `BudgetExceededError` (returned with `isError=true`) if exceeded."
+)
+
+_PROVIDER_ENUM = ["auto", "host", "mock", "anthropic", "openai", "openai_compat", "bedrock"]
+_JURY_BACKEND_ENUM = ["auto", "host", "llm", "jev", "mock"]
+
+
+def _llm_params(default_budget: float = 5.0) -> dict[str, dict[str, Any]]:
+    """Shared optional LLM provider, model, budget, cache, and ledger schema properties."""
+    return {
+        "budget_usd": {
+            "type": "number",
+            "minimum": 0.0,
+            "default": default_budget,
+            "description": f"Maximum allowed USD spend for this call before aborting with BudgetExceededError (default: {default_budget}).",
+        },
+        "provider": {
+            "type": "string",
+            "enum": _PROVIDER_ENUM,
+            "default": "auto",
+            "description": "LLM backend: 'auto' detects configured API keys or falls back to zero-spend 'host' prompt delegation; 'mock' runs deterministic $0.00 offline output.",
+        },
+        "model": {
+            "type": "string",
+            "description": "Optional provider-specific model identifier override (defaults to the active provider's standard judge/adversary model).",
+        },
+        "ledger_path": {
+            "type": "string",
+            "default": ".courtroom_data/ledger.json",
+            "description": "Path to the JSON spend ledger file updated with call token and cost records.",
+        },
+        "cache_dir": {
+            "type": "string",
+            "default": ".courtroom_data/cache",
+            "description": "Directory for SHA-256 disk response caching ($0.00 on cache hits).",
+        },
+    }
+
+
+def _annotations(
+    title: str,
+    *,
+    read_only: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> dict[str, Any]:
+    return {
+        "title": title,
+        "readOnlyHint": read_only,
+        "destructiveHint": False,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+def _out_schema(props: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": props,
+        "additionalProperties": True,
+    }
+
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "court_verify_evidence",
-        "description": "Bailiff deterministic verification for verbatim quotes, AST citations, or command exhibits.",
+        "description": (
+            "Verify a single evidence exhibit deterministically in pure Python ($0.00, no LLM) against source files or saved SHA-256 command receipts. "
+            "Read-only and side-effect-free; inspects quote text, Python AST or TypeScript/JavaScript symbols and line ranges, or command receipt JSONs. "
+            "Returns a structured result with `status` set to `'VERIFIED'` or `'UNVERIFIED'` and an explanation `reason` on mismatches (sets `isError=true` only if `exhibit` is missing or malformed). "
+            "Use this to fact-check specific citations; use `court_replay_gate` to compare baseline vs. candidate diff outputs, or `court_review_diff` to scan a git patch."
+        ),
+        "annotations": _annotations("Verify Evidence Exhibit", read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "exhibit": {"type": "object"},
-                "repo_root": {"type": "string"},
-                "source_lookup": {"type": "object"},
-                "require_receipt": {"type": "boolean"},
+                "exhibit": {
+                    "type": "object",
+                    "description": "Evidence exhibit object specifying a file quote, AST/symbol reference, or command receipt to verify.",
+                    "properties": {
+                        "id": {"type": "string", "description": "Identifier for this exhibit (for example 'E1')."},
+                        "source": {"type": "string", "description": "Relative file path or source document ID containing the quoted text."},
+                        "quote": {"type": "string", "description": "Verbatim substring expected to appear in `source` (normalized for whitespace)."},
+                        "ast_ref": {"type": "string", "description": "Python or JS/TS reference formatted as `path/to/file.py:SymbolName` or `path/to/file.py:10-25`."},
+                        "command": {"type": "string", "description": "Shell command string previously recorded via `courtroom bailiff run`."},
+                        "exit_code": {"type": "integer", "description": "Expected process exit code for a command exhibit (defaults to 0 when omitted)."},
+                        "receipt_path": {"type": "string", "description": "Optional path to a `.courtroom_data/exhibits/<sha256>.json` receipt file."},
+                        "output_sha256": {"type": "string", "description": "Optional SHA-256 hex digest of recorded stdout/stderr for receipt verification."},
+                        "finding": {"type": "string", "description": "Optional prose summary accompanying the exhibit."},
+                    },
+                    "additionalProperties": True,
+                },
+                "repo_root": {
+                    "type": "string",
+                    "description": "Repository root directory used to resolve relative `source`, `ast_ref`, and receipt paths (required when verifying files on disk without `source_lookup`).",
+                },
+                "source_lookup": {
+                    "type": "object",
+                    "description": "Optional in-memory mapping of `{source_id: text}` used to verify quote exhibits without reading files from disk.",
+                    "additionalProperties": {"type": "string"},
+                },
+                "require_receipt": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, command exhibits must match a recorded `.courtroom_data/exhibits/<sha256>.json` receipt file on disk to pass.",
+                },
             },
             "required": ["exhibit"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "id": {"type": "string", "description": "Exhibit identifier echoed from the input."},
+                "status": {"type": "string", "description": "Verification status: 'VERIFIED' or 'UNVERIFIED'."},
+                "reason": {"type": "string", "description": "Human-readable verification summary or failure reason."},
+                "quote": {"type": "string", "description": "Verified or checked quote text if applicable."},
+                "command": {"type": "string", "description": "Command string if checking a command exhibit."},
+                "exit_code": {"type": "integer", "description": "Recorded command exit code when present."},
+                "receipt_verified": {"type": "boolean", "description": "Whether a cryptographic command receipt on disk matched."},
+            }
+        ),
     },
     {
         "name": "court_assemble_law",
-        "description": "Assemble hierarchical Parts 0-3 Law (Owner Decisions, Case Law, ENABLED Rules, Conventions).",
+        "description": (
+            "Load and format the complete repository Law text from `law_dir` ($0.00, read-only, no LLM). "
+            "Reads `owner_decisions.md`, `CASE_LAW.json`, enabled rules from `rulebook.json`, and `conventions.md` without modifying files. "
+            "Returns the full assembled `law` string; raises an error (`isError=true`) if `law_dir` or required law files cannot be read. "
+            "Use this only when the full rulebook is needed (small rulebooks or audits); prefer `court_route_law` during normal coding tasks to keep context O(1) and omit superseded rulings."
+        ),
+        "annotations": _annotations("Assemble Full Law", read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
-            "properties": {"law_dir": {"type": "string"}},
+            "properties": {
+                "law_dir": {
+                    "type": "string",
+                    "description": "Path to the directory containing `owner_decisions.md`, `CASE_LAW.json`, `rulebook.json`, and `conventions.md`.",
+                },
+            },
             "required": ["law_dir"],
+            "additionalProperties": False,
         },
-    },
-    {
-        "name": "court_challenge",
-        "description": "Step 1: Challenge a plan (.json/.md/.yaml) with Prosecutor and Public Defender.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "plan_path": {"type": "string"},
-                "law_dir": {"type": "string"},
-                "repo_root": {"type": "string"},
-                "out_path": {"type": "string"},
-                "full_law": {"type": "boolean"},
-                "budget_usd": {"type": "number"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "ledger_path": {"type": "string"},
-                "cache_dir": {"type": "string"},
-            },
-            "required": ["plan_path", "law_dir"],
-        },
-    },
-    {
-        "name": "court_judge",
-        "description": "Step 1: Judge a plan against challenges and rebuttals, enforcing Bailiff gates and auto-creating docket.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "plan_path": {"type": "string"},
-                "rebuttal_path": {"type": "string"},
-                "challenge_path": {"type": "string"},
-                "law_dir": {"type": "string"},
-                "repo_root": {"type": "string"},
-                "docket_path": {"type": "string"},
-                "out_path": {"type": "string"},
-                "full_law": {"type": "boolean"},
-                "budget_usd": {"type": "number"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "ledger_path": {"type": "string"},
-                "cache_dir": {"type": "string"},
-            },
-            "required": ["plan_path", "rebuttal_path", "challenge_path", "law_dir"],
-        },
-    },
-    {
-        "name": "court_replay_gate",
-        "description": "Step 3a: Zero-cost replay gate and blast-radius boundary verification.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "baseline_path": {"type": "string"},
-                "candidate_path": {"type": "string"},
-                "expectations": {"type": "array", "items": {"type": "string"}},
-                "plan_path": {"type": "string"},
-                "changed_files": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["baseline_path", "candidate_path"],
-        },
-    },
-    {
-        "name": "court_trial_round",
-        "description": "Step 3c: Run evaluation trials across sample artifacts with Bailiff fact-checking.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "ours_path": {"type": "string"},
-                "manifest_path": {"type": "string"},
-                "law_dir": {"type": "string"},
-                "out_dir": {"type": "string"},
-                "reuse_b_dir": {"type": "string"},
-                "previous_round_dir": {"type": "string"},
-                "appeals_path": {"type": "string"},
-                "mode": {"type": "string"},
-                "budget_usd": {"type": "number"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "ledger_path": {"type": "string"},
-                "cache_dir": {"type": "string"},
-            },
-            "required": ["ours_path", "manifest_path", "law_dir", "out_dir"],
-        },
-    },
-    {
-        "name": "court_closing",
-        "description": "Step 4: Run closing hearing over grouped round losses.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "round_dir": {"type": "string"},
-                "brief_path": {"type": "string"},
-                "law_dir": {"type": "string"},
-                "tracker_path": {"type": "string"},
-                "budget_usd": {"type": "number"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "ledger_path": {"type": "string"},
-                "cache_dir": {"type": "string"},
-            },
-            "required": ["round_dir", "brief_path", "law_dir"],
-        },
+        "outputSchema": _out_schema(
+            {
+                "law": {"type": "string", "description": "Complete formatted text combining all Parts 0-3 Law sources in priority order."},
+            }
+        ),
     },
     {
         "name": "court_route_law",
-        "description": "MoE-style sparse law router returning active, scoped Top-K Law and episodic lessons under an O(1) budget.",
+        "description": (
+            "Retrieve only the active, file-scoped repository rules, precedents, and episodic lessons relevant to your current edits under an O(1) character budget ($0.00, read-only, no LLM). "
+            "Purely read-only; omits `[SUPERSEDED]` owner decisions and scores rules by path glob and keyword match against `changed_files` and `query`. "
+            "Returns bounded `law_text`, matched IDs, and estimated token usage (sets `isError=true` if `law_dir` is invalid). "
+            "Use this by default before planning or editing; use `court_assemble_law` only when you explicitly require every active rule and decision unpruned."
+        ),
+        "annotations": _annotations("Route Sparse Law", read_only=True, idempotent=True, open_world=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "law_dir": {"type": "string"},
-                "changed_files": {"type": "array", "items": {"type": "string"}},
-                "query": {"type": "string"},
-                "top_k": {"type": "integer"},
-                "active_only": {"type": "boolean"},
-                "include_disabled": {"type": "boolean"},
-                "max_chars": {"type": "integer"},
+                "law_dir": {
+                    "type": "string",
+                    "description": "Path to the governance `law/` directory.",
+                },
+                "changed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of relative file paths being modified; used to activate matching scoped rules and precedents.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Task goal or search keywords used to rank relevant precedents and episodic lessons.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 6,
+                    "description": "Maximum number of scoped rules and precedents to include after global invariants.",
+                },
+                "active_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true, exclude `[SUPERSEDED]` entries from `owner_decisions.md` in the returned text.",
+                },
+                "include_disabled": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, also include non-binding `DISABLED` rule proposals for inspection.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 200,
+                    "default": 8000,
+                    "description": "Hard character ceiling on the returned `law_text` packet to enforce O(1) prompt size.",
+                },
             },
             "required": ["law_dir"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "law_text": {"type": "string", "description": "Bounded prompt-ready text of global invariants plus Top-K matched rules and lessons."},
+                "estimated_tokens": {"type": "integer", "description": "Approximate token count of `law_text`."},
+                "selected_rule_ids": {"type": "array", "items": {"type": "string"}, "description": "Enabled rule IDs selected for this context."},
+                "selected_precedent_ids": {"type": "array", "items": {"type": "string"}, "description": "Precedent IDs selected for this context."},
+            }
+        ),
+    },
+    {
+        "name": "court_challenge",
+        "description": (
+            "Run an adversarial Prosecutor (risk/correctness) and Public Defender (simplicity/YAGNI) challenge against an implementation plan before coding begins. "
+            "Verifies cited plan evidence via the Bailiff first, then writes either a `.challenge.json` file or (when `provider='auto'` with no API key) a `.host_challenge_request.json` prompt packet (`status='awaiting_host_review'`) at $0.00, updating `ledger_path` and `cache_dir` for paid runs. "
+            "Raises `isError=true` if the plan file is invalid or `budget_usd` would be exceeded. "
+            "Run this before `court_judge`; for smaller brownfield tasks that do not need multi-file plan hearings, use `court_contract` instead."
+        ),
+        "annotations": _annotations("Challenge Implementation Plan", read_only=False, idempotent=False, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plan_path": {
+                    "type": "string",
+                    "description": "Path to the implementation plan file (`.json`, `.md`, or `.yaml`) containing items, blast radius, and `E#` evidence exhibits.",
+                },
+                "law_dir": {
+                    "type": "string",
+                    "description": "Path to the repository `law/` directory providing active rules and precedents.",
+                },
+                "repo_root": {
+                    "type": "string",
+                    "description": "Repository root path used by the Bailiff to verify file quotes, AST symbols, and command receipts.",
+                },
+                "out_path": {
+                    "type": "string",
+                    "description": "Optional output path for the generated challenge artifact (defaults to `<plan_stem>.challenge.json`).",
+                },
+                "full_law": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass O(1) sparse law routing and pass the entire active rulebook.",
+                },
+                **_llm_params(default_budget=5.0),
+            },
+            "required": ["plan_path", "law_dir"],
+            "additionalProperties": False,
+        },
+        "outputSchema": _out_schema(
+            {
+                "plan_id": {"type": "string", "description": "Plan identifier from the input plan file."},
+                "status": {"type": "string", "description": "Set to `'awaiting_host_review'` when returning isolated host subagent prompts, or omitted when completed directly."},
+                "objections": {"type": "array", "items": {"type": "object"}, "description": "List of Prosecutor and Public Defender objections (empty while awaiting host review)."},
+                "bailiff_evidence_audit": {"type": "array", "items": {"type": "object"}, "description": "Deterministic Bailiff verification status for every `E#` exhibit cited in the plan."},
+                "request_path": {"type": "string", "description": "Path to the host challenge request JSON when awaiting host subagent evaluation."},
+            }
+        ),
+    },
+    {
+        "name": "court_judge",
+        "description": (
+            "Adjudicate an implementation plan against its challenges and written rebuttal, enforcing deterministic Bailiff evidence gates and optionally creating an anti-drift `docket.json`. "
+            "Any defended item or plan citing `UNVERIFIED` evidence is deterministically rejected (`overall='rejected'`) across all providers before approving scope; writes `.verdict.json` (or `.host_judge_request.json` when awaiting host subagent evaluation) and optionally `docket_path`. "
+            "Sets `isError=true` if input files fail validation or `budget_usd` is exceeded. "
+            "Prerequisite: run `court_challenge` and author a rebuttal file first; use `court_contract` if you only need a lightweight file-boundary contract."
+        ),
+        "annotations": _annotations("Judge Implementation Plan", read_only=False, idempotent=False, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plan_path": {"type": "string", "description": "Path to the implementation plan file (`.json`, `.md`, or `.yaml`)."},
+                "rebuttal_path": {"type": "string", "description": "Path to the rebuttal file responding to every `major` objection with amendments or `VERIFIED` evidence IDs."},
+                "challenge_path": {"type": "string", "description": "Path to the `.challenge.json` artifact produced by `court_challenge` or `plan record-challenge`."},
+                "law_dir": {"type": "string", "description": "Path to the repository `law/` directory."},
+                "repo_root": {"type": "string", "description": "Repository root path for deterministic Bailiff evidence verification."},
+                "docket_path": {
+                    "type": "string",
+                    "description": "Optional path to auto-create the active Task Docket JSON (`docket.json`) when the plan is approved.",
+                },
+                "out_path": {
+                    "type": "string",
+                    "description": "Optional output path for the verdict file (defaults to `<plan_stem>.verdict.json`).",
+                },
+                "full_law": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, inject the full active Law instead of O(1) sparse file-scoped Law.",
+                },
+                **_llm_params(default_budget=5.0),
+            },
+            "required": ["plan_path", "rebuttal_path", "challenge_path", "law_dir"],
+            "additionalProperties": False,
+        },
+        "outputSchema": _out_schema(
+            {
+                "plan_id": {"type": "string", "description": "Evaluated plan identifier."},
+                "overall": {"type": "string", "description": "Verdict outcome: `'approved'`, `'approved_with_conditions'`, `'rejected'`, or `'awaiting_host_review'`."},
+                "item_rulings": {"type": "array", "items": {"type": "object"}, "description": "Per-item verdicts and binding conditions."},
+                "binding_conditions": {"type": "array", "items": {"type": "string"}, "description": "Conditions that must hold during implementation."},
+                "new_precedents": {"type": "array", "items": {"type": "object"}, "description": "Any new case-law precedents recorded from this ruling."},
+            }
+        ),
+    },
+    {
+        "name": "court_replay_gate",
+        "description": (
+            "Verify deterministic pipeline output diffs and file blast-radius compliance between baseline and candidate JSON artifacts ($0.00, read-only, no LLM). "
+            "Reads JSON/plan files on disk without mutating state, checking whether diffs match `expectations` and whether `changed_files` stay inside the plan's `allowed_files`/`forbidden_files`. "
+            "Returns structured results with `passed` (`true`/`false`), `unpredicted_diffs`, and `blast_radius_violations` (`isError=true` only on unreadable files). "
+            "Use this for comparing JSON extraction outputs against a baseline; use `court_review_diff` for git unified diffs or `court_docket_checkpoint` during live code edits."
+        ),
+        "annotations": _annotations("Run Replay & Blast-Radius Gate", read_only=True, idempotent=True, open_world=False),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline_path": {"type": "string", "description": "Path to the reference baseline JSON artifact."},
+                "candidate_path": {"type": "string", "description": "Path to the newly generated candidate JSON artifact."},
+                "expectations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Expected field transitions formatted as `DOC_ID.field=VALUE` (for example `DOC-001.status=GRANTED`).",
+                },
+                "plan_path": {
+                    "type": "string",
+                    "description": "Optional approved plan file whose `blast_radius` (`allowed_files`/`forbidden_files`) validates `changed_files`.",
+                },
+                "changed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of relative file paths touched during the run, checked against `plan_path` blast radius.",
+                },
+            },
+            "required": ["baseline_path", "candidate_path"],
+            "additionalProperties": False,
+        },
+        "outputSchema": _out_schema(
+            {
+                "passed": {"type": "boolean", "description": "True when all expectations matched, no unpredicted diffs appeared, and zero blast-radius violations occurred."},
+                "total_diffs": {"type": "integer", "description": "Total field-level differences detected between baseline and candidate."},
+                "expected_matched": {"type": "array", "items": {"type": "string"}, "description": "Expectations that matched the candidate diff."},
+                "missing_expectations": {"type": "array", "items": {"type": "string"}, "description": "Declared expectations that were not satisfied."},
+                "unpredicted_diffs": {"type": "array", "items": {"type": "object"}, "description": "Unexpected changes outside `expectations`."},
+                "blast_radius_violations": {"type": "array", "items": {"type": "string"}, "description": "Changed files violating `allowed_files` or `forbidden_files`."},
+            }
+        ),
+    },
+    {
+        "name": "court_trial_round",
+        "description": (
+            "Run blinded adversarial evaluation trials comparing Party A candidate outputs against an independent Party B across a manifest corpus, grounded in Bailiff verification and active Law. "
+            "Provenance labels are stripped and A/B slots randomized on non-mock runs; writes per-item JSON trials and `summary.json` into `out_dir`, updating `ledger_path` and `cache_dir`. "
+            "Sets `isError=true` on missing manifests or `budget_usd` exhaustion. "
+            "Use this for multi-item batch/pipeline evaluations (`mode='pipeline'`); for software code verification against specs, prefer `court_blind_test` followed by `court_review_diff`."
+        ),
+        "annotations": _annotations("Run Blinded Trial Round", read_only=False, idempotent=False, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ours_path": {"type": "string", "description": "Path to Party A's candidate outputs JSON file."},
+                "manifest_path": {"type": "string", "description": "Path to the evaluation manifest JSON listing sample items and source paths."},
+                "law_dir": {"type": "string", "description": "Path to the repository `law/` directory."},
+                "out_dir": {"type": "string", "description": "Output directory where trial records and `summary.json` will be written."},
+                "reuse_b_dir": {
+                    "type": "string",
+                    "description": "Optional prior round directory from which to reuse independent Party B outputs instead of re-generating them.",
+                },
+                "previous_round_dir": {
+                    "type": "string",
+                    "description": "Optional previous round directory used to track deltas and baseline stability.",
+                },
+                "appeals_path": {
+                    "type": "string",
+                    "description": "Optional JSON file containing grounded appeals for contested items.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["pipeline", "software", "architecture"],
+                    "default": "pipeline",
+                    "description": "Evaluation jurisdiction mode (`pipeline`, `software`, or `architecture`).",
+                },
+                **_llm_params(default_budget=5.0),
+            },
+            "required": ["ours_path", "manifest_path", "law_dir", "out_dir"],
+            "additionalProperties": False,
+        },
+        "outputSchema": _out_schema(
+            {
+                "round_id": {"type": "string", "description": "Round directory identifier."},
+                "mode": {"type": "string", "description": "Jurisdiction mode evaluated."},
+                "total_docs": {"type": "integer", "description": "Total manifest items evaluated."},
+                "agreements": {"type": "integer", "description": "Count of items where Party A and Party B agreed."},
+                "contested": {"type": "integer", "description": "Count of disputed items sent to adversarial trial."},
+                "party_a_losses": {"type": "array", "items": {"type": "string"}, "description": "Item IDs ruled against Party A."},
+                "round_cost_usd": {"type": "number", "description": "Actual USD spent during this round ($0.00 on mock/host/cache hits)."},
+                "simulated_cost_usd": {"type": "number", "description": "Estimated simulated cost when running with `provider='mock'`."},
+                "baseline_check": {"type": "string", "description": "Baseline stability status summary."},
+            }
+        ),
+    },
+    {
+        "name": "court_closing",
+        "description": (
+            "Convene a closing hearing over grouped losses from a completed trial round (`round_dir`) and a submitted `ClosingBrief` (`brief_path`), distilling recurring fixes into `MEMORY_INDEX.json`. "
+            "Writes `closing_verdict.json` (or `host_closing_request.json` when awaiting host delegation) inside `round_dir`, optionally appends to `tracker_path`, and updates scoped episodic memory in `law_dir`. "
+            "Sets `isError=true` if the brief fails schema validation or `budget_usd` is exceeded. "
+            "Prerequisite: run `court_trial_round` first; do not call this for single-diff git reviews (use `court_review_diff`)."
+        ),
+        "annotations": _annotations("Run Closing Hearing", read_only=False, idempotent=False, open_world=True),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "round_dir": {"type": "string", "description": "Completed trial round directory containing `summary.json` and trial JSONs."},
+                "brief_path": {"type": "string", "description": "Path to the structured closing brief JSON (`BRIEF.json`) grouping `party_a_losses` by root cause."},
+                "law_dir": {"type": "string", "description": "Path to the repository `law/` directory where distilled lessons are recorded."},
+                "tracker_path": {"type": "string", "description": "Optional path to `tracker.md` to append the closing decision summary."},
+                **_llm_params(default_budget=5.0),
+            },
+            "required": ["round_dir", "brief_path", "law_dir"],
+            "additionalProperties": False,
+        },
+        "outputSchema": _out_schema(
+            {
+                "round_id": {"type": "string", "description": "Evaluated trial round identifier."},
+                "decision": {"type": "string", "description": "Closing verdict: `'continue'` or `'consensus'` (present when judgment completed)."},
+                "status": {"type": "string", "description": "Set to `'awaiting_host_review'` when emitting a host delegation prompt packet."},
+                "require_fix": {"type": "array", "items": {"type": "object"}, "description": "Ordered list of required rule or code follow-up actions."},
+                "summary": {"type": "string", "description": "Judge's closing rationale summary."},
+            }
+        ),
     },
     {
         "name": "court_docket_checkpoint",
-        "description": "Anti-drift Task Docket checkpoint (Layer-0 blast radius & circuit breaker, optional System-1 Jury, or completion gate).",
+        "description": (
+            "Enforce Task Docket file boundaries (`allowed_files` / `forbidden_files`), diff-smell scans, retry circuit breakers, and task completion gates against an active `docket.json`. "
+            "Updates `docket_path` in place with event history and failure counts (`$0.00` locally unless `jury_backend` invokes a paid LLM); when `check_completion=true`, checks whether all docket items are verified/done before finishing. "
+            "Returns structured `action` (`'pass'`, `'warn'`, or `'block'`) with exact `violations` or `open_items`; sets `isError=true` only if `docket_path` is missing or unreadable. "
+            "Use this mid-task when tracking an approved plan or contract; use `court_review_diff` when no `docket.json` exists."
+        ),
+        "annotations": _annotations("Enforce Docket Checkpoint", read_only=False, idempotent=False, open_world=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "docket_path": {"type": "string"},
-                "changed_files": {"type": "array", "items": {"type": "string"}},
-                "action_summary": {"type": "string"},
-                "law_dir": {"type": "string"},
-                "jury_backend": {"type": "string"},
-                "diff_text": {"type": "string"},
-                "check_completion": {"type": "boolean"},
+                "docket_path": {
+                    "type": "string",
+                    "description": "Path to the active `docket.json` created by `court_judge` or `court_contract`.",
+                },
+                "changed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Relative paths of files modified or about to be edited; validated against docket blast radius.",
+                },
+                "action_summary": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Short 1-line summary of the current edit or action for drift evaluation.",
+                },
+                "law_dir": {
+                    "type": "string",
+                    "description": "Optional path to `law/` so `route_law` can supply file-scoped invariants when `jury_backend` is enabled.",
+                },
+                "jury_backend": {
+                    "type": "string",
+                    "enum": ["none", *_JURY_BACKEND_ENUM],
+                    "default": "none",
+                    "description": "Optional Jury drift-scoring backend: `'none'` runs deterministic $0.00 local checks only; `'host'`/`'auto'`/`'llm'`/`'jev'`/`'mock'` enable Jury checks.",
+                },
+                "diff_text": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional unified diff snippet scanned for test skips, type suppressions, deleted assertions, secrets, and Python syntax errors.",
+                },
+                "check_completion": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, run the completion gate verifying zero open docket items remain and the circuit breaker is not halted.",
+                },
             },
             "required": ["docket_path"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "action": {"type": "string", "description": "Checkpoint outcome: `'pass'`, `'warn'`, or `'block'`."},
+                "layer": {"type": "string", "description": "Guardrail layer that produced the decision (for example `'system_0_blast_radius'`)."},
+                "violations": {"type": "array", "items": {"type": "string"}, "description": "List of blast-radius, smell, or syntax violations detected."},
+                "passed": {"type": "boolean", "description": "Completion-gate pass flag (returned when `check_completion=true`)."},
+                "open_items": {"type": "array", "items": {"type": "string"}, "description": "Remaining incomplete docket item IDs (when `check_completion=true`)."},
+                "halted": {"type": "boolean", "description": "True if consecutive failures tripped the docket circuit breaker."},
+                "cost_usd": {"type": "number", "description": "LLM spend incurred ($0.00 for deterministic or host/mock checks)."},
+            }
+        ),
     },
     {
         "name": "court_jury_evaluate",
-        "description": "Run System-1 Jury drift check (auto-selects zero-key Host, single-key LLM, opt-in Jev, or mock).",
+        "description": (
+            "Score whether a proposed or in-progress code edit stays aligned with the task goal without scope creep using the pluggable Jury evaluator. "
+            "Auto-detects zero-key host heuristics (`backend='host'`), fast single-key LLM, local Ollama, opt-in Jev SDK, or offline `mock`, updating ledger/cache on paid calls without modifying repository source files. "
+            "Returns calibrated `on_track`, `scope_creep`, `drift_type`, and `action` (`'pass'`, `'warn'`, `'block'`, or `'escalate_judge'`). "
+            "Use this for direct scoring of a custom JSON context `packet`; prefer `court_review_diff` for git patches or `court_docket_checkpoint` for docket-tracked edits."
+        ),
+        "annotations": _annotations("Evaluate Task Drift (Jury)", read_only=False, idempotent=False, open_world=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "packet": {"type": "object"},
-                "backend": {"type": "string"},
-                "on_track_threshold": {"type": "number"},
-                "scope_creep_threshold": {"type": "number"},
-                "budget_usd": {"type": "number"},
+                "packet": {
+                    "type": "object",
+                    "description": "Compact context packet describing the goal, modified files, and diff excerpt to evaluate for drift.",
+                    "properties": {
+                        "goal": {"type": "string", "description": "Approved task goal or plan objective."},
+                        "changed_files": {"type": "array", "items": {"type": "string"}, "description": "List of modified relative file paths."},
+                        "action_summary": {"type": "string", "description": "Short summary of what this edit does."},
+                        "diff_excerpt": {"type": "string", "description": "Bounded unified diff snippet."},
+                        "routed_law": {"type": "string", "description": "Optional O(1) scoped Law invariants."},
+                        "mode": {"type": "string", "enum": ["software", "architecture", "pipeline"], "description": "Jurisdiction mode."},
+                        "open_items": {"type": "array", "items": {"type": "string"}, "description": "Remaining open Task Docket items."},
+                    },
+                    "additionalProperties": True,
+                },
+                "backend": {
+                    "type": "string",
+                    "enum": _JURY_BACKEND_ENUM,
+                    "default": "auto",
+                    "description": "Jury backend selector (`'auto'`, `'host'`, `'llm'`, `'jev'`, or `'mock'`).",
+                },
+                "on_track_threshold": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.70,
+                    "description": "Minimum `on_track` score (0.0-1.0) required to pass without warning/escalation.",
+                },
+                "scope_creep_threshold": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.65,
+                    "description": "Maximum `scope_creep` score (0.0-1.0) allowed before flagging off-task edits.",
+                },
+                "budget_usd": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 2.0,
+                    "description": "Maximum allowed USD spend if a paid LLM backend is selected.",
+                },
             },
             "required": ["packet"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "backend": {"type": "string", "description": "Resolved Jury backend (`host`, `llm`, `jev`, or `mock`)."},
+                "on_track": {"type": "number", "description": "Alignment score from 0.0 (off-task) to 1.0 (fully aligned)."},
+                "scope_creep": {"type": "number", "description": "Scope-creep probability from 0.0 to 1.0."},
+                "drift_type": {"type": "string", "description": "Classification: `aligned`, `tangential_refactor`, `gold_plating`, `stuck_loop`, or `law_violation`."},
+                "risk_level": {"type": "string", "description": "Severity level: `low`, `medium`, `high`, or `critical`."},
+                "confidence": {"type": "number", "description": "Evaluator confidence score (0.0-1.0)."},
+                "action": {"type": "string", "description": "Recommended action: `pass`, `warn`, `block`, or `escalate_judge`."},
+                "reason": {"type": "string", "description": "Concise explanation of the ruling."},
+            }
+        ),
     },
     {
         "name": "court_review_diff",
-        "description": "Zero-setup adversarial review of a unified diff or uncommitted git changes.",
+        "description": (
+            "Review a unified diff or uncommitted git changes (including untracked files) for anti-cheating diff smells, Python syntax errors, file blast-radius violations, and optional adversarial review. "
+            "Runs local deterministic Python checks first at $0.00, auto-fast-tracks trivial <=25-line non-sensitive single-file diffs, and optionally escalates to Jury/Prosecutor/Defender (or returns `awaiting_host_review` prompts when `provider='auto'` without API keys) while never mutating repo source files. "
+            "Returns `verdict` (`'pass'`, `'warn'`, or `'block'`), `smells`, `syntax_errors`, `blast_radius_violations`, and `cost_usd`. "
+            "Use this as the default pre-commit or PR diff check; use `court_replay_gate` for baseline-vs-candidate JSON pipeline outputs."
+        ),
+        "annotations": _annotations("Review Git Diff", read_only=False, idempotent=False, open_world=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "diff_text": {"type": "string"},
-                "diff_file": {"type": "string"},
-                "repo_root": {"type": "string"},
-                "staged": {"type": "boolean"},
-                "law_dir": {"type": "string"},
-                "plan_path": {"type": "string"},
-                "docket_path": {"type": "string"},
-                "jury_backend": {"type": "string"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "deep": {"type": "boolean"},
-                "include_governance": {"type": "boolean"},
-                "budget_usd": {"type": "number"},
+                "diff_text": {
+                    "type": "string",
+                    "description": "Raw unified diff string to inspect directly; takes precedence over `diff_file` and git working-tree lookup.",
+                },
+                "diff_file": {
+                    "type": "string",
+                    "description": "Path to a saved `.diff`/`.patch` file; used when `diff_text` is omitted.",
+                },
+                "repo_root": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Git repository root directory used to read uncommitted/staged changes when neither `diff_text` nor `diff_file` is supplied.",
+                },
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true and reading from git, inspect staged changes (`git diff --cached`) instead of unstaged working-tree changes.",
+                },
+                "law_dir": {
+                    "type": "string",
+                    "description": "Optional path to `law/` for O(1) sparse rule injection during Jury and deep review.",
+                },
+                "plan_path": {
+                    "type": "string",
+                    "description": "Optional plan file supplying `allowed_files`/`forbidden_files` for blast-radius checking when no docket is provided.",
+                },
+                "docket_path": {
+                    "type": "string",
+                    "description": "Optional active `docket.json` path supplying blast-radius boundaries.",
+                },
+                "jury_backend": {
+                    "type": "string",
+                    "enum": _JURY_BACKEND_ENUM,
+                    "default": "auto",
+                    "description": "Jury drift evaluator backend (`'auto'`, `'host'`, `'llm'`, `'jev'`, or `'mock'`).",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": _PROVIDER_ENUM,
+                    "default": "auto",
+                    "description": "LLM provider for optional deep Prosecutor/Defender challenge when escalated or `deep=true`.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override for deep review.",
+                },
+                "deep": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, force Prosecutor + Public Defender review even on small diffs (emits host prompts if no API key is present).",
+                },
+                "include_governance": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, include harness config files (`.claude/`, `.cursor/`, `.agents/`, `plans/`, `SKILL.md`) in diff checks instead of filtering them.",
+                },
+                "budget_usd": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 1.0,
+                    "description": "Maximum allowed USD spend if paid Jury/Advocate calls execute (default: 1.0).",
+                },
             },
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "verdict": {"type": "string", "description": "Overall review result: `'pass'`, `'warn'`, or `'block'`."},
+                "layer": {"type": "string", "description": "Stopping layer (for example `'system_0_fast_track'`, `'system_0_smells'`, `'system_0_blast_radius'`, or `'system_2_awaiting_host'`)."},
+                "changed_files": {"type": "array", "items": {"type": "string"}, "description": "Normalized list of changed files inspected."},
+                "blast_radius_violations": {"type": "array", "items": {"type": "string"}, "description": "Detected out-of-scope or forbidden file modifications."},
+                "smells": {"type": "array", "items": {"type": "object"}, "description": "Detected anti-cheating or security smells (`.skip`, `@ts-ignore`, `as any`, deleted assertions, secrets)."},
+                "syntax_errors": {"type": "array", "items": {"type": "object"}, "description": "Python syntax errors detected in changed files."},
+                "awaiting_host_review": {"type": "boolean", "description": "True when deep review emitted host subagent prompt packets instead of calling a paid API."},
+                "cost_usd": {"type": "number", "description": "Actual USD spent ($0.00 on System-0, mock, or host runs)."},
+            }
+        ),
     },
     {
         "name": "court_blind_test",
-        "description": "Software-mode Blind Spec-to-Test runner (prepare isolated interface packet, generate black-box tests, or verify with Bailiff receipt).",
+        "description": (
+            "Run isolated black-box spec-to-test verification in software repositories in three sequential actions (`prepare`, `generate`, `verify`). "
+            "`prepare` extracts ONLY public interfaces and spec criteria into `.courtroom_data/blind_test_request.json` without exposing implementation bodies or existing tests; `generate` calls an LLM (or returns host prompts) and optionally writes `write_test_path`; `verify` executes `test_command` and saves a SHA-256 command receipt in `.courtroom_data/exhibits/`. "
+            "Returns structured isolation status, generated test metadata, or command verification results (`isError=true` if required paths/commands are invalid or `budget_usd` is exceeded). "
+            "Use `prepare` -> `generate` -> `verify` for independent testing of new features; use `court_trial_round` for manifest data pipelines."
+        ),
+        "annotations": _annotations("Blind Spec-to-Test Runner", read_only=False, idempotent=False, open_world=True),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["prepare", "generate", "verify"]},
-                "spec_path": {"type": "string"},
-                "interface_files": {"type": "array", "items": {"type": "string"}},
-                "law_dir": {"type": "string"},
-                "repo_root": {"type": "string"},
-                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
-                "test_command": {"type": "string"},
-                "write_test_path": {"type": "string"},
-                "provider": {"type": "string"},
-                "model": {"type": "string"},
-                "budget_usd": {"type": "number"},
+                "action": {
+                    "type": "string",
+                    "enum": ["prepare", "generate", "verify"],
+                    "description": "Lifecycle phase: `'prepare'` creates an isolated interface-only prompt packet; `'generate'` produces tests via LLM (or host fallback); `'verify'` executes `test_command` and records a SHA-256 Bailiff receipt.",
+                },
+                "spec_path": {
+                    "type": "string",
+                    "description": "Path to the spec, `contract.yaml`, or `PLAN-NNN` file (required for `action='prepare'` or `'generate'`).",
+                },
+                "interface_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Source files from which ONLY public interfaces/signatures are extracted (implementation bodies are stripped).",
+                },
+                "law_dir": {
+                    "type": "string",
+                    "description": "Optional path to `law/` for injecting file-scoped invariants into the blind test prompt.",
+                },
+                "repo_root": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Repository root path used to resolve files and confine generated test paths.",
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Explicit behavioral acceptance criteria for the blind tester to assert.",
+                },
+                "test_command": {
+                    "type": "string",
+                    "description": "Test shell command executed via the Bailiff (`required` for `action='verify'`, optional post-generation run in `'generate'`).",
+                },
+                "write_test_path": {
+                    "type": "string",
+                    "description": "Optional relative destination inside `repo_root` where `action='generate'` writes the generated blind test file.",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": _PROVIDER_ENUM,
+                    "default": "auto",
+                    "description": "LLM backend for `action='generate'`; `'auto'` without keys falls back cleanly to `'awaiting_host_generation'`.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model identifier override for `action='generate'`.",
+                },
+                "budget_usd": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 2.0,
+                    "description": "Maximum USD spend permitted when `action='generate'` calls a paid LLM.",
+                },
             },
             "required": ["action"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "status": {"type": "string", "description": "Outcome status (`awaiting_host_generation`, `generated`, `VERIFIED`, or `UNVERIFIED`)."},
+                "implementation_isolated": {"type": "boolean", "description": "True when only public interfaces/specs were exposed without implementation bodies."},
+                "request_path": {"type": "string", "description": "Path to `.courtroom_data/blind_test_request.json` when prepared for host generation."},
+                "written_test_path": {"type": "string", "description": "Path where generated blind test code was saved, if requested."},
+                "passed": {"type": "boolean", "description": "True when `test_command` exited with code 0 (returned by `action='verify'`)."},
+                "exit_code": {"type": "integer", "description": "Executed test command exit code (when `verify` runs)."},
+                "output_sha256": {"type": "string", "description": "SHA-256 digest of the blind test command output."},
+                "receipt_path": {"type": "string", "description": "Path to the saved `.courtroom_data/exhibits/<sha256>.json` receipt."},
+            }
+        ),
     },
     {
         "name": "court_contract",
-        "description": "Tier-1 lightweight brownfield contract governance (create contract.yaml + docket.json or verify git diff).",
+        "description": (
+            "Create or verify a lightweight brownfield file-scope contract without multi-file JSON plan hearings ($0.00, pure Python, no LLM). "
+            "`action='create'` writes `contract_path` (`.courtroom_data/contract.yaml`) and initializes `docket_path` (`.courtroom_data/docket.json`), recommending escalation if `allowed_files` touches sensitive paths (`auth`, `billing`, `migrations`, workflows); `action='check'` verifies current git changes against the contract and docket. "
+            "Returns `contract_path`, `recommended_tier`, or `passed` (`false` on blast-radius or smell failures); sets `isError=true` on missing files or invalid actions. "
+            "Use this for ordinary brownfield features; use `court_challenge` + `court_judge` instead for high-stakes architecture RFCs or sensitive security modules."
+        ),
+        "annotations": _annotations("Create or Check Scope Contract", read_only=False, idempotent=False, open_world=False),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["create", "check"]},
-                "goal": {"type": "string"},
-                "allowed_files": {"type": "array", "items": {"type": "string"}},
-                "forbidden_files": {"type": "array", "items": {"type": "string"}},
-                "criteria": {"type": "array", "items": {"type": "string"}},
-                "contract_path": {"type": "string"},
-                "docket_path": {"type": "string"},
-                "repo_root": {"type": "string"},
-                "staged": {"type": "boolean"},
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "check"],
+                    "description": "`'create'` writes `contract.yaml` + `docket.json` from `goal` and file globs; `'check'` verifies current git changes against the active contract.",
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "Plain-English task goal recorded in the contract (used by `action='create'`).",
+                },
+                "allowed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Glob patterns or file paths permitted for modification (`action='create'`).",
+                },
+                "forbidden_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Glob patterns or file paths explicitly barred from modification (`action='create'`).",
+                },
+                "criteria": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Acceptance criteria checklist items tracked on the generated docket (`action='create'`).",
+                },
+                "contract_path": {
+                    "type": "string",
+                    "default": ".courtroom_data/contract.yaml",
+                    "description": "Path where the YAML contract is written (`create`) or read from (`check`).",
+                },
+                "docket_path": {
+                    "type": "string",
+                    "default": ".courtroom_data/docket.json",
+                    "description": "Path to the synchronized Task Docket JSON.",
+                },
+                "repo_root": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Git repository root inspected during `action='check'`.",
+                },
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true during `action='check'`, verify staged git changes rather than unstaged working-tree diffs.",
+                },
             },
             "required": ["action"],
+            "additionalProperties": False,
         },
+        "outputSchema": _out_schema(
+            {
+                "contract_path": {"type": "string", "description": "Path to the YAML contract file (when `action='create'`)."},
+                "docket_path": {"type": "string", "description": "Path to the created docket file (when `action='create'`)."},
+                "recommended_tier": {"type": "string", "description": "Suggested governance tier (`'tier_1_contract'` or `'tier_2_full_court'` if sensitive paths are targeted)."},
+                "advisories": {"type": "array", "items": {"type": "string"}, "description": "Sensitive-path warnings or setup notes."},
+                "passed": {"type": "boolean", "description": "True when git changes conform to the contract with zero high/critical smells (`action='check'`)."},
+                "blast_radius_violations": {"type": "array", "items": {"type": "string"}, "description": "Out-of-contract modified files (`action='check'`)."},
+                "smells": {"type": "array", "items": {"type": "object"}, "description": "Detected diff smells (`action='check'`)."},
+                "cost_usd": {"type": "number", "description": "Always `0.0` (deterministic local check)."},
+            }
+        ),
     },
 ]
 
@@ -441,13 +1023,18 @@ def handle_request(
         return None
 
     if method == "initialize":
+        requested_ver = str(params.get("protocolVersion") or "")
+        protocol_version = (
+            requested_ver if requested_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        )
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": protocol_version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "agent-courtroom", "version": __version__},
+                "instructions": SERVER_INSTRUCTIONS,
             },
         }
 
@@ -463,13 +1050,16 @@ def handle_request(
         tool_args = params.get("arguments") or {}
         try:
             output = dispatch_tool(tool_name, tool_args, sampling_fn=sampling_fn)
+            result_payload: dict[str, Any] = {
+                "content": [{"type": "text", "text": json.dumps(output, indent=2)}],
+                "isError": False,
+            }
+            if isinstance(output, dict):
+                result_payload["structuredContent"] = output
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(output, indent=2)}],
-                    "isError": False,
-                },
+                "result": result_payload,
             }
         except Exception as exc:
             return {

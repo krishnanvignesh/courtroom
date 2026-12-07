@@ -5,6 +5,16 @@ All notable changes to `agent-courtroom` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-08
+
+### Improved
+
+- **MCP `2025-06-18` Schema & Glama TDQS Upgrade (`src/courtroom/mcp_server.py`)**:
+  - Added server-level `SERVER_INSTRUCTIONS` in `initialize` responses along with protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`).
+  - Added `structuredContent` to `tools/call` dictionary responses alongside `content`.
+  - Upgraded all 13 `court_*` tool definitions with plain-English action/behavior/disambiguation descriptions, 100% parameter `description` coverage (including nested `exhibit` and `packet` fields, defaults, enums, and numeric bounds), MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and typed `outputSchema` definitions.
+  - Added `tests/test_mcp_schema_quality.py` enforcing schema coverage, annotations, server instructions, and structured output invariants.
+
 ## [0.3.1] - 2026-12-08
 
 ### Changed
