@@ -11,6 +11,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![MCP: 13 Tools](https://img.shields.io/badge/MCP-13%20tools-8a2be2.svg)
+[![Glama MCP Server](https://glama.ai/mcp/servers/krishnanvignesh/courtroom/badges/score.svg)](https://glama.ai/mcp/servers/krishnanvignesh/courtroom)
 
 [Live Interactive Demo](https://krishnanvignesh.github.io/courtroom/) · [How It Works](docs/HOW_IT_WORKS.md) · [Public Roadmap](ROADMAP.md) · [Contribute](CONTRIBUTING.md)
 
