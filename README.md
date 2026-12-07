@@ -13,11 +13,11 @@
 ![MCP: 13 Tools](https://img.shields.io/badge/MCP-13%20tools-8a2be2.svg)
 [![Glama MCP Server](https://glama.ai/mcp/servers/krishnanvignesh/courtroom/badges/score.svg)](https://glama.ai/mcp/servers/krishnanvignesh/courtroom)
 
-[Live Interactive Demo](https://krishnanvignesh.github.io/courtroom/) · [How It Works](docs/HOW_IT_WORKS.md) · [Public Roadmap](ROADMAP.md) · [Contribute](CONTRIBUTING.md)
+[Live Interactive Demo](https://krishnanvignesh.github.io/courtroom/) · [How It Works](https://github.com/krishnanvignesh/courtroom/blob/main/docs/HOW_IT_WORKS.md) · [Public Roadmap](https://github.com/krishnanvignesh/courtroom/blob/main/ROADMAP.md) · [Contribute](https://github.com/krishnanvignesh/courtroom/blob/main/CONTRIBUTING.md)
 
 </div>
 
-![Courtroom AI Harness — Without vs With](assets/before-after.png)
+![Courtroom AI Harness — Without vs With](https://raw.githubusercontent.com/krishnanvignesh/courtroom/main/assets/before-after.png)
 
 ---
 
@@ -175,10 +175,12 @@ Courtroom is open-source (MIT) and built with the community. If you use AI codin
 - **Reusable GitHub Action** — post PR summary comments with diff smells, blast-radius status, and Bailiff verification counts.
 - **Open Agent-Drift Benchmark Suite** — reproducible tasks comparing coding agents with vs. without an AI harness.
 
-Check the [**Public Roadmap**](ROADMAP.md), browse [**open issues**](https://github.com/krishnanvignesh/courtroom/issues), or read [**CONTRIBUTING.md**](CONTRIBUTING.md) to jump in.
+Check the [**Public Roadmap**](https://github.com/krishnanvignesh/courtroom/blob/main/ROADMAP.md), browse [**open issues**](https://github.com/krishnanvignesh/courtroom/issues), or read [**CONTRIBUTING.md**](https://github.com/krishnanvignesh/courtroom/blob/main/CONTRIBUTING.md) to jump in.
 
 > ⭐ **If Courtroom saves you from one sneaky agent regression, please [give the repo a star](https://github.com/krishnanvignesh/courtroom)** — it helps other developers find the project and attracts new contributors!
 
 ---
 
-[Live Interactive Demo](https://krishnanvignesh.github.io/courtroom/) · [Architecture Deep Dive](docs/HOW_IT_WORKS.md) · [Public Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
+[Live Interactive Demo](https://krishnanvignesh.github.io/courtroom/) · [Architecture Deep Dive](https://github.com/krishnanvignesh/courtroom/blob/main/docs/HOW_IT_WORKS.md) · [Public Roadmap](https://github.com/krishnanvignesh/courtroom/blob/main/ROADMAP.md) · [Contributing](https://github.com/krishnanvignesh/courtroom/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/krishnanvignesh/courtroom/blob/main/CHANGELOG.md) · [Security](https://github.com/krishnanvignesh/courtroom/blob/main/SECURITY.md) · [MIT License](https://github.com/krishnanvignesh/courtroom/blob/main/LICENSE)
+
+<!-- mcp-name: io.github.krishnanvignesh/courtroom -->

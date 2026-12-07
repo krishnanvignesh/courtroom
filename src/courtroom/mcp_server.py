@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from courtroom import __version__
 from courtroom.blind_test import run_blind_test
 from courtroom.closing import run_closing_hearing
 from courtroom.contract import check_contract, create_contract
@@ -446,7 +447,7 @@ def handle_request(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-courtroom", "version": "0.3.0"},
+                "serverInfo": {"name": "agent-courtroom", "version": __version__},
             },
         }
 

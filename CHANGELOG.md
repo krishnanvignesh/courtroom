@@ -5,6 +5,14 @@ All notable changes to `agent-courtroom` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-08
+
+### Changed
+
+- **Slim AI-Harness `README.md` & PyPI Rendering**: Rewrote `README.md` around AI-harness positioning with a 10-second `uvx --from agent-courtroom` quickstart, refreshed `before-after.png` / `hero-overview.png` / `social-preview.png`, Glama MCP Server badge, absolute GitHub URLs so images and doc links render cleanly on PyPI, and `<!-- mcp-name: io.github.krishnanvignesh/courtroom -->` for Official MCP Registry verification.
+- **Ecosystem & Collaboration Infrastructure**: Added `ROADMAP.md`, expanded `CONTRIBUTING.md`, added `.github/ISSUE_TEMPLATE/collaboration.yml`, added `glama.json`, updated `pyproject.toml` keywords/URLs, and added `.github/workflows/publish.yml` for automated PyPI releases.
+- **MCP Server Version Sync (`src/courtroom/mcp_server.py`)**: Reads `serverInfo.version` dynamically from `courtroom.__version__`.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
