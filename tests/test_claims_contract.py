@@ -90,7 +90,7 @@ def test_antigravity_paths_and_no_leaked_internal_references() -> None:
 
 
 def test_all_presets_render_and_pass_doc_check(tmp_path: Path) -> None:
-    for preset in ("software-default", "arch-default", "boe-pipeline"):
+    for preset in ("software-default", "arch-default", "boe-pipeline", "react-frontend"):
         ws = init_workspace(tmp_path / preset, preset=preset)
         res = run_doc_check(ws / "SKILL.md", law_dir=ws / "law", require_rendered=True)
         assert res["passed"] is True, f"Preset {preset} failed doc_check: {res}"
@@ -181,3 +181,15 @@ def test_readme_offline_sample_lifecycle_runs_at_zero_real_cost(tmp_path: Path, 
     summary = json.loads((round_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["round_cost_usd"] == 0.0
     assert summary["party_a_losses"] == ["DOC-002"]
+
+
+def test_react_frontend_preset(tmp_path: Path) -> None:
+    ws = init_workspace(tmp_path / "react", preset="react-frontend")
+    content = (ws / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "ReactFrontend" in content
+    assert "Accessibility" in content
+    assert "React Hooks" in content
+    assert "State Management" in content
+    assert "TypeScript Safety" in content
+    assert "{{PROJECT}}" not in content

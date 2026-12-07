@@ -1,0 +1,8 @@
+{
+  "PROJECT": "ReactFrontend",
+  "SYSTEM_UNDER_TEST": "React components, hooks, state management, accessibility, and TypeScript interfaces",
+  "PROD_MODEL": "Claude Sonnet 4.6",
+  "COURT_MODEL": "claude-sonnet-4-6",
+  "PATH": ".agents/skills/courtroom",
+  "COURT_CODE_DIR": "tools/courtroom"
+}
