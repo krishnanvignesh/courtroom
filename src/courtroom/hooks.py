@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from courtroom.docket import check_checkpoint, check_completion_gate
-from courtroom.jury import JuryClient
+from courtroom.docket import check_checkpoint, check_completion_gate, load_docket
+from courtroom.jury import JuryClient, analyze_diff_smells
+from courtroom.paths import is_governance_file
+from courtroom.review_diff import _load_git_diff, parse_unified_diff
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -65,15 +67,29 @@ def _install_cursor_hooks(root: Path, docket_path: str, cmd: str) -> Path:
     pre_cmd = f"{cmd} hook-check --event pre-edit --format cursor --stdin --docket {docket_path}"
     stop_cmd = f"{cmd} hook-check --event stop --format cursor --stdin --docket {docket_path}"
 
-    before_list = list(hooks.get("beforeFileEdit", []))
-    if not any("courtroom" in json.dumps(entry) for entry in before_list):
-        before_list.append({"command": pre_cmd})
-    hooks["beforeFileEdit"] = before_list
+    pre_list = list(hooks.get("preToolUse", []))
+    if not any("courtroom" in json.dumps(entry) and "pre-edit" in json.dumps(entry) for entry in pre_list):
+        pre_list.append(
+            {
+                "command": pre_cmd,
+                "matcher": "Write|StrReplace|Delete",
+                "failClosed": True,
+            }
+        )
+    hooks["preToolUse"] = pre_list
 
-    stop_list = list(hooks.get("onStop", []))
-    if not any("courtroom" in json.dumps(entry) for entry in stop_list):
+    stop_list = list(hooks.get("stop", []))
+    if not any("courtroom" in json.dumps(entry) and "stop" in json.dumps(entry) for entry in stop_list):
         stop_list.append({"command": stop_cmd})
-    hooks["onStop"] = stop_list
+    hooks["stop"] = stop_list
+
+    for legacy_key in ("beforeFileEdit", "onStop"):
+        if legacy_key in hooks and isinstance(hooks[legacy_key], list):
+            kept = [entry for entry in hooks[legacy_key] if "courtroom" not in json.dumps(entry)]
+            if kept:
+                hooks[legacy_key] = kept
+            else:
+                del hooks[legacy_key]
 
     _write_json_dict(hooks_path, data)
     return hooks_path
@@ -285,8 +301,49 @@ def run_hook_check(
                 output_format,
             )
         res = check_completion_gate(d_path)
-        raw_code = 0 if res["passed"] else 2
-        return _format_hook_output(event, raw_code, {"event": event, **res}, output_format)
+        d_data = load_docket(d_path)
+        blocking_smells: list[dict[str, Any]] = []
+        try:
+            raw_diff = _load_git_diff(eff_root, staged=False, include_untracked=True)
+        except (RuntimeError, OSError):
+            raw_diff = ""
+
+        if raw_diff.strip():
+            parsed = parse_unified_diff(raw_diff)
+            allowed_list = list(d_data.get("allowed_files", []) or [])
+            explicit_gov = any(is_governance_file(p) for p in allowed_list)
+            changed_files: list[str] = []
+            for f_entry in parsed["files"]:
+                fpath = str(f_entry.get("path", ""))
+                if not fpath or fpath == ".courtroom_data" or fpath.startswith(".courtroom_data/"):
+                    continue
+                if not explicit_gov and is_governance_file(fpath):
+                    continue
+                changed_files.append(fpath)
+            if changed_files:
+                allowed_set = set(changed_files) | {"<diff>"}
+                smells = [s for s in analyze_diff_smells(raw_diff, changed_files) if s["file"] in allowed_set]
+                blocking_smells = [s for s in smells if s.get("severity") in ("critical", "high")]
+
+        passed = bool(res["passed"]) and not blocking_smells
+        reason_parts: list[str] = []
+        if not res["passed"] and res.get("reason"):
+            reason_parts.append(str(res["reason"]))
+        if blocking_smells:
+            reason_parts.append(
+                "Blocking diff smell(s) detected: "
+                + "; ".join(f"[{s['severity']}] {s['detail']}" for s in blocking_smells[:3])
+            )
+        combined_reason = " ".join(reason_parts) if reason_parts else str(res.get("reason", ""))
+        raw_code = 0 if passed else 2
+        payload = {
+            "event": event,
+            **res,
+            "passed": passed,
+            "reason": combined_reason,
+            "smells": blocking_smells,
+        }
+        return _format_hook_output(event, raw_code, payload, output_format)
 
     files = [file_path] if file_path else ctx["files"]
     if event == "pre-edit":

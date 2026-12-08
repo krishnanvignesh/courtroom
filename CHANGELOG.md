@@ -5,6 +5,16 @@ All notable changes to `agent-courtroom` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-08
+
+### Fixed
+
+- **Cursor `preToolUse` & `stop` Hook Schema (`src/courtroom/hooks.py`, `src/courtroom/doctor.py`)**: Updated `install-hooks --agent cursor` to write Cursor's documented `preToolUse` (`matcher: "Write|StrReplace|Delete"`, `failClosed: true`) and `stop` events instead of `beforeFileEdit`/`onStop`, automatically migrating legacy Courtroom entries while preserving unrelated hooks and updating `courtroom doctor` diagnostics.
+- **Stop-Hook Diff-Smell Gate (`src/courtroom/hooks.py`)**: Extended `hook-check --event stop` to scan working-tree/staged/untracked diffs with `analyze_diff_smells()` and block (`exit 2`) on `critical`/`high` suppressions (`.skip`, `@ts-ignore`, `as any`, `# type: ignore`, deleted assertions, secrets).
+- **Staged + Unstaged Diff Inspection (`src/courtroom/review_diff.py`, `src/courtroom/contract.py`)**: Updated `_load_git_diff()` to run `git diff HEAD` when `HEAD` exists (falling back cleanly to `git diff --cached` + `git diff` in unborn repos) so staged changes are checked automatically by default alongside unstaged and untracked files.
+- **Auto-Docket Detection (`src/courtroom/review_diff.py`)**: Added automatic detection of active `.courtroom_data/docket.json` under `--repo-root` when `--plan`/`--docket` are omitted (`--no-docket` / `auto_docket=False` to disable), so `courtroom review-diff --repo-root .` enforces blast-radius boundaries out of the box.
+- **Zero-Egress Local Default (`src/courtroom/review_diff.py`, `src/courtroom/mcp_server.py`)**: Changed `review_diff` and `court_review_diff` defaults (`--jury-provider` / `--provider`) from `"auto"` to local-only `"host"` so diffs never leave the machine to OpenAI/Anthropic APIs even when API keys are set in the environment unless explicitly requested.
+
 ## [0.3.2] - 2026-12-08
 
 ### Improved

@@ -597,10 +597,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "court_review_diff",
         "description": (
-            "Review a unified diff or uncommitted git changes (including untracked files) for anti-cheating diff smells, Python syntax errors, file blast-radius violations, and optional adversarial review. "
-            "Runs local deterministic Python checks first at $0.00, auto-fast-tracks trivial <=25-line non-sensitive single-file diffs, and optionally escalates to Jury/Prosecutor/Defender (or returns `awaiting_host_review` prompts when `provider='auto'` without API keys) while never mutating repo source files. "
-            "Returns `verdict` (`'pass'`, `'warn'`, or `'block'`), `smells`, `syntax_errors`, `blast_radius_violations`, and `cost_usd`. "
-            "Use this as the default pre-commit or PR diff check; use `court_replay_gate` for baseline-vs-candidate JSON pipeline outputs."
+            "Review a unified diff or git working-tree/staged changes (including untracked files) for anti-cheating diff smells, Python syntax errors (`ast.parse`), file blast-radius violations, and optional adversarial review. "
+            "Runs local deterministic checks at $0.00 across staged + unstaged + untracked changes by default, auto-detects active `.courtroom_data/docket.json`, and defaults `jury_backend` and `provider` to local-only `'host'` so diffs never leave the machine unless `'auto'` or an LLM provider is explicitly chosen (use project linters or `court_verify_evidence` for non-Python syntax/symbols). "
+            "Returns `verdict` (`'pass'`, `'warn'`, or `'block'`), `smells`, `syntax_errors`, `blast_radius_violations`, and `cost_usd` while never mutating repo source files."
         ),
         "annotations": _annotations("Review Git Diff", read_only=False, idempotent=False, open_world=True),
         "inputSchema": {
@@ -622,7 +621,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "staged": {
                     "type": "boolean",
                     "default": False,
-                    "description": "When true and reading from git, inspect staged changes (`git diff --cached`) instead of unstaged working-tree changes.",
+                    "description": "When true and reading from git, inspect staged changes (`git diff --cached`) only; default checks staged + unstaged + untracked changes.",
                 },
                 "law_dir": {
                     "type": "string",
@@ -634,19 +633,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "docket_path": {
                     "type": "string",
-                    "description": "Optional active `docket.json` path supplying blast-radius boundaries.",
+                    "description": "Optional active `docket.json` path supplying blast-radius boundaries (auto-detected from `.courtroom_data/docket.json` when omitted).",
+                },
+                "auto_docket": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Auto-detect active `.courtroom_data/docket.json` under `repo_root` when `plan_path` and `docket_path` are omitted.",
                 },
                 "jury_backend": {
                     "type": "string",
                     "enum": _JURY_BACKEND_ENUM,
-                    "default": "auto",
-                    "description": "Jury drift evaluator backend (`'auto'`, `'host'`, `'llm'`, `'jev'`, or `'mock'`).",
+                    "default": "host",
+                    "description": "Jury drift evaluator backend (`'host'` default for local zero-egress review, or `'auto'`, `'llm'`, `'jev'`, `'mock'`).",
                 },
                 "provider": {
                     "type": "string",
                     "enum": _PROVIDER_ENUM,
-                    "default": "auto",
-                    "description": "LLM provider for optional deep Prosecutor/Defender challenge when escalated or `deep=true`.",
+                    "default": "host",
+                    "description": "LLM provider for optional deep Prosecutor/Defender challenge (`'host'` default for local zero-egress prompts, or explicit provider).",
                 },
                 "model": {
                     "type": "string",
@@ -967,8 +971,9 @@ def dispatch_tool(
             law_dir=args.get("law_dir"),
             plan_path=args.get("plan_path"),
             docket_path=args.get("docket_path"),
-            jury_backend=str(args.get("jury_backend", "auto")),
-            provider=str(args.get("provider", "auto")),
+            auto_docket=bool(args.get("auto_docket", True)),
+            jury_backend=str(args.get("jury_backend", "host")),
+            provider=str(args.get("provider", "host")),
             model=args.get("model"),
             deep=bool(args.get("deep", False)),
             include_governance=bool(args.get("include_governance", False)),

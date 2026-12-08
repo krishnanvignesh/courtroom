@@ -64,9 +64,17 @@ def _check_installed_hooks(root: Path) -> tuple[dict[str, Any], list[str], list[
             hooks = cfg.get("hooks") or {}
             found["cursor"] = {
                 "path": str(cursor_path),
-                "has_before_file_edit": bool(hooks.get("beforeFileEdit")),
-                "has_on_stop": bool(hooks.get("onStop")),
+                "has_pre_tool_use": bool(hooks.get("preToolUse")),
+                "has_stop": bool(hooks.get("stop")),
             }
+            if any(
+                isinstance(hooks.get(k), list) and "courtroom" in json.dumps(hooks[k])
+                for k in ("beforeFileEdit", "onStop")
+            ):
+                warnings.append(
+                    f"Legacy Cursor hook keys (`beforeFileEdit`/`onStop`) found in {cursor_path}; "
+                    "re-run `courtroom install-hooks --agent cursor` to migrate to `preToolUse`/`stop`."
+                )
         except json.JSONDecodeError as exc:
             errors.append(f"Corrupt JSON in {cursor_path}: {exc}")
 

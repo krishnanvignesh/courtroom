@@ -119,6 +119,8 @@ def _synthesize_untracked_diffs(repo_root: str | Path) -> str:
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     if status_proc.returncode != 0:
@@ -155,19 +157,42 @@ def _synthesize_untracked_diffs(repo_root: str | Path) -> str:
     return "".join(chunks)
 
 
-def _load_git_diff(repo_root: str | Path, staged: bool = False, include_untracked: bool = True) -> str:
-    cmd = ["git", "diff", "--cached"] if staged else ["git", "diff"]
-    proc = subprocess.run(
-        cmd,
+def _run_git(args: list[str], repo_root: str | Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed: {proc.stderr.strip()}")
-    diff_out = proc.stdout
-    if not staged and include_untracked:
+
+
+def _load_git_diff(repo_root: str | Path, staged: bool = False, include_untracked: bool = True) -> str:
+    if staged:
+        proc = _run_git(["diff", "--cached"], repo_root)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git diff failed: {proc.stderr.strip()}")
+        return proc.stdout
+
+    head_proc = _run_git(["rev-parse", "--verify", "HEAD"], repo_root)
+    if head_proc.returncode == 0:
+        proc = _run_git(["diff", "HEAD"], repo_root)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git diff failed: {proc.stderr.strip()}")
+        diff_out = proc.stdout
+    else:
+        cached_proc = _run_git(["diff", "--cached"], repo_root)
+        if cached_proc.returncode != 0:
+            raise RuntimeError(f"git diff --cached failed: {cached_proc.stderr.strip()}")
+        wt_proc = _run_git(["diff"], repo_root)
+        if wt_proc.returncode != 0:
+            raise RuntimeError(f"git diff failed: {wt_proc.stderr.strip()}")
+        parts = [p for p in (cached_proc.stdout, wt_proc.stdout) if p.strip()]
+        diff_out = "\n".join(p.rstrip("\n") for p in parts) + ("\n" if parts else "")
+
+    if include_untracked:
         extra = _synthesize_untracked_diffs(repo_root)
         if extra:
             diff_out = (diff_out.rstrip("\n") + "\n" + extra) if diff_out.strip() else extra
@@ -250,8 +275,9 @@ def review_diff(
     law_dir: str | Path | None = None,
     plan_path: str | Path | None = None,
     docket_path: str | Path | None = None,
-    jury_backend: str = "auto",
-    provider: str = "auto",
+    auto_docket: bool = True,
+    jury_backend: str = "host",
+    provider: str = "host",
     model: str | None = None,
     deep: bool = False,
     budget_usd: float = 1.0,
@@ -284,19 +310,37 @@ def review_diff(
         plan_goal = str(blast_plan.get("goal", "") or "") or None
         allowed_list = (blast_plan.get("blast_radius") or {}).get("allowed_files", [])
         explicit_gov_allowed = any(is_governance_file(p) for p in allowed_list)
-    elif docket_path is not None and Path(docket_path).is_file():
-        d_data = load_docket(docket_path)
-        forbidden_files = list(d_data.get("forbidden_files", []))
-        plan_goal = str(d_data.get("goal", "") or "") or None
-        allowed_list = d_data.get("allowed_files", [])
-        explicit_gov_allowed = any(is_governance_file(p) for p in allowed_list)
-        blast_plan = {
-            "goal": d_data.get("goal", ""),
-            "blast_radius": {
-                "allowed_files": allowed_list,
-                "forbidden_files": forbidden_files,
-            },
-        }
+    else:
+        resolved_docket: Path | None = None
+        is_auto_docket = False
+        if docket_path is not None:
+            cand = Path(docket_path)
+            if not cand.is_file() and not cand.is_absolute():
+                alt = Path(repo_root) / cand
+                if alt.is_file():
+                    cand = alt
+            if cand.is_file():
+                resolved_docket = cand
+        elif auto_docket and diff_text is None:
+            cand = Path(repo_root) / ".courtroom_data" / "docket.json"
+            if cand.is_file():
+                resolved_docket = cand
+                is_auto_docket = True
+
+        if resolved_docket is not None:
+            d_data = load_docket(resolved_docket)
+            if (not is_auto_docket) or d_data.get("status") == "active":
+                forbidden_files = list(d_data.get("forbidden_files", []))
+                plan_goal = str(d_data.get("goal", "") or "") or None
+                allowed_list = d_data.get("allowed_files", [])
+                explicit_gov_allowed = any(is_governance_file(p) for p in allowed_list)
+                blast_plan = {
+                    "goal": d_data.get("goal", ""),
+                    "blast_radius": {
+                        "allowed_files": allowed_list,
+                        "forbidden_files": forbidden_files,
+                    },
+                }
 
     # Filter out .courtroom_data/** always, and governance artifacts unless requested/planned
     filtered_files: list[dict[str, Any]] = []
@@ -570,14 +614,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-setup adversarial review of a git diff.")
     parser.add_argument("--diff-file", default=None, help="Read unified diff from file instead of git diff.")
     parser.add_argument("--repo-root", default=".", help="Git repository root.")
-    parser.add_argument("--staged", action="store_true", help="Inspect staged diff (git diff --cached).")
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Inspect staged changes only (git diff --cached); default checks staged + unstaged + untracked.",
+    )
     parser.add_argument("--law-dir", default=None, help="Optional law directory for sparse MoE routing.")
     parser.add_argument("--plan", default=None, help="Optional PLAN-NNN file for blast-radius checks.")
     parser.add_argument("--docket", default=None, help="Optional active docket.json for blast-radius checks.")
-    parser.add_argument("--jury-provider", default="auto", choices=["auto", "mock", "host", "llm", "jev"])
+    parser.add_argument(
+        "--no-docket",
+        dest="auto_docket",
+        action="store_false",
+        default=True,
+        help="Do not auto-detect .courtroom_data/docket.json under --repo-root.",
+    )
+    parser.add_argument("--jury-provider", default="host", choices=["auto", "mock", "host", "llm", "jev"])
     parser.add_argument(
         "--provider",
-        default="auto",
+        default="host",
         choices=["auto", "mock", "host", "bedrock", "anthropic", "openai", "openai_compat"],
     )
     parser.add_argument("--model", default=None)
@@ -596,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
         law_dir=args.law_dir,
         plan_path=args.plan,
         docket_path=args.docket,
+        auto_docket=args.auto_docket,
         jury_backend=args.jury_provider,
         provider=args.provider,
         model=args.model,

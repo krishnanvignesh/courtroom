@@ -14,7 +14,7 @@ from courtroom.cli import main as cli_main
 from courtroom.closing import run_closing_hearing
 from courtroom.contract import check_contract, create_contract
 from courtroom.court import run_court_round
-from courtroom.docket import create_docket_from_plan, load_docket
+from courtroom.docket import create_docket_from_plan, load_docket, record_step_progress
 from courtroom.doctor import run_doctor
 from courtroom.evidence import run_command_exhibit, verify_ast_citation, verify_exhibit
 from courtroom.hooks import install_hooks, run_hook_check
@@ -1425,3 +1425,125 @@ def test_ts_tsx_interface_extraction_balanced_delimiters_and_const_exports(tmp_p
 
     for leaked in ("hiddenToken", "hiddenDrawerImpl", "hiddenMath", "hiddenCreate", "hiddenFmt"):
         assert leaked not in iface
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def test_v033_staged_unborn_auto_docket_local_default_and_stop_smells(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src" / "billing").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Courtroom Test")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    # 1. Unborn repo (no commits yet) with staged smell must still be scanned and blocked
+    app_ts = repo / "src" / "app.ts"
+    app_test = repo / "tests" / "app.test.ts"
+    app_test.write_text("it.skip('ok', () => { expect(1).toBe(1); });\n", encoding="utf-8")
+    _git(repo, "add", "tests/app.test.ts")
+    unborn_res = review_diff(repo_root=repo)
+    assert unborn_res["verdict"] == "block"
+    assert unborn_res["layer"] == "system_0_smells"
+
+    # Commit clean baseline so HEAD exists
+    app_ts.write_text("export const x = 1;\n", encoding="utf-8")
+    app_test.write_text("test('ok', () => { expect(1).toBe(1); });\n", encoding="utf-8")
+    (repo / "src" / "billing" / "charge.py").write_text("def charge():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    # 2. Staged high smell (@ts-ignore) after HEAD exists must be scanned and blocked by review_diff(repo_root=repo)
+    app_ts.write_text("// @ts-ignore\nexport const x = 1;\n", encoding="utf-8")
+    _git(repo, "add", "src/app.ts")
+    staged_res = review_diff(repo_root=repo)
+    assert staged_res["verdict"] == "block"
+    assert any(s["rule"] == "type_suppression_added" for s in staged_res["smells"])
+    _git(repo, "reset", "HEAD", "--", "src/app.ts")
+    app_ts.write_text("export const x = 1;\n", encoding="utf-8")
+
+    # 3. Auto-docket detection blocks forbidden edit even when docket_path is omitted
+    create_contract(
+        goal="Update app only",
+        allowed_files=["src/app.ts"],
+        forbidden_files=["src/billing/**"],
+        criteria=["Export x cleanly"],
+        contract_path=repo / ".courtroom_data" / "contract.yaml",
+        docket_path=repo / ".courtroom_data" / "docket.json",
+    )
+    (repo / "src" / "billing" / "charge.py").write_text("def charge():\n    return 2\n", encoding="utf-8")
+    auto_docket_res = review_diff(repo_root=repo)
+    assert auto_docket_res["verdict"] == "block"
+    assert auto_docket_res["layer"] == "system_0_blast_radius"
+    no_docket_res = review_diff(repo_root=repo, auto_docket=False)
+    assert no_docket_res["blast_radius_violations"] == []
+    assert no_docket_res["layer"] == "system_1_jury"
+    (repo / "src" / "billing" / "charge.py").write_text("def charge():\n    return 1\n", encoding="utf-8")
+
+    # 4. >25-line diff defaults to local 'host' backend (zero remote API calls even with OPENAI_API_KEY set)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-never-call")
+    large_lines = "\n".join(f"+def fn_{i}(): return {i}" for i in range(30))
+    large_diff = (
+        "diff --git a/src/big.py b/src/big.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/src/big.py\n"
+        "@@ -0,0 +1,30 @@\n"
+        f"{large_lines}\n"
+    )
+    local_res = review_diff(diff_text=large_diff)
+    assert local_res["jury"]["backend"] == "host"
+    assert local_res["cost_usd"] == 0.0
+
+    # 5. Stop hook blocks on @ts-ignore even when docket ITEM-1 is done, and passes once removed
+    docket_file = repo / ".courtroom_data" / "docket.json"
+    record_step_progress(docket_file, "ITEM-1", "done", summary="Done.")
+    app_ts.write_text("// @ts-ignore\nexport const x = 2;\n", encoding="utf-8")
+    c_stop_blk, p_stop_blk = run_hook_check("stop", docket_file, repo_root=repo)
+    assert c_stop_blk == 2
+    assert p_stop_blk["passed"] is False
+    assert p_stop_blk["smells"]
+    c_agy, p_agy = run_hook_check("stop", docket_file, repo_root=repo, output_format="antigravity")
+    assert c_agy == 0 and p_agy["decision"] == "continue"
+
+    app_ts.write_text("export const x = 2;\n", encoding="utf-8")
+    c_stop_ok, p_stop_ok = run_hook_check("stop", docket_file, repo_root=repo)
+    assert c_stop_ok == 0
+    assert p_stop_ok["passed"] is True
+    assert p_stop_ok["smells"] == []
+
+
+def test_doctor_cursor_hook_schema_and_legacy_warning(tmp_path: Path) -> None:
+    install_hooks(tmp_path, agent="cursor")
+    doc_new = run_doctor(repo_root=tmp_path)
+    assert doc_new["ok"] is True
+    assert doc_new["hooks"]["cursor"]["has_pre_tool_use"] is True
+    assert doc_new["hooks"]["cursor"]["has_stop"] is True
+
+    # Simulate legacy Cursor hooks.json to verify doctor warns cleanly
+    (tmp_path / ".cursor" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hooks": {
+                    "beforeFileEdit": [{"command": "courtroom hook-check --event pre-edit --stdin"}],
+                    "onStop": [{"command": "courtroom hook-check --event stop --stdin"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc_legacy = run_doctor(repo_root=tmp_path)
+    assert any("beforeFileEdit" in w for w in doc_legacy["warnings"])
