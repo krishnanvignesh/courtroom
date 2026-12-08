@@ -135,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_render = sub.add_parser("render-skill", help="Render SKILL.md template from a preset or args.")
-    p_render.add_argument("--preset", choices=["boe-pipeline", "software-default", "arch-default", "react-frontend"], default="software-default")
+    p_render.add_argument("--preset", choices=["boe-pipeline", "software-default", "arch-default", "react-frontend"])
     p_render.add_argument("--project")
     p_render.add_argument("--system")
     p_render.add_argument("--prod-model")

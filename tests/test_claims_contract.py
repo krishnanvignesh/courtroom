@@ -78,6 +78,8 @@ def test_antigravity_paths_and_no_leaked_internal_references() -> None:
         REPO_ROOT / "skills" / "courtroom" / "presets" / "software-default.json",
         REPO_ROOT / "skills" / "courtroom" / "presets" / "arch-default.json",
         REPO_ROOT / "examples" / "sample_workspace" / "SKILL.md",
+        REPO_ROOT / "skills" / "courtroom" / "presets" / "react-frontend.json",
+        REPO_ROOT / "skills" / "courtroom" / "templates" / "react-frontend.SKILL.md",
     ]
     for path in files_to_scan:
         content = path.read_text(encoding="utf-8")
@@ -193,3 +195,26 @@ def test_react_frontend_preset(tmp_path: Path) -> None:
     assert "State Management" in content
     assert "TypeScript Safety" in content
     assert "{{PROJECT}}" not in content
+
+def test_render_skill_without_preset(tmp_path: Path) -> None:
+    out = tmp_path / "SKILL.md"
+
+    assert cli_main([
+        "render-skill",
+        "--project", "CustomProject",
+        "--system", "CustomSystem",
+        "--out", str(out),
+    ]) == 0
+
+    content = out.read_text(encoding="utf-8")
+    assert "CustomProject" in content
+    assert "CustomSystem" in content
+    assert "React Frontend Conventions" not in content
+
+    generic = (REPO_ROOT / "skills/courtroom/SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    from courtroom.cli import _load_skill_template
+    assert _load_skill_template(
+        REPO_ROOT / "skills/courtroom"
+    ) == generic

@@ -58,7 +58,7 @@ AI coding agents, software reviewers, and human owners working on **{{PROJECT}}*
 - Test user-visible component behavior.
 - Verify keyboard navigation and accessibility.
 - Run the project's lint, type-check and test commands.
-s
+
 ## Locations
 
 | Artifact | Location |
